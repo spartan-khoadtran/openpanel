@@ -12,11 +12,98 @@ Requires a `read` or `root` client — the default `write` client does not have 
 | Endpoint | Description |
 |----------|-------------|
 | `GET /export/events` | Paginated list of raw events with optional filtering |
+| `GET /export/events/changes` | All events in insert order, with a cursor. Made to copy a project and follow new events |
+| `GET /export/events/summary` | Total event count, first and last event time, and the count per UTC day |
 | `GET /export/charts` | Aggregated time-series data with breakdowns |
 
 ### Filtering events
 
 The `/export/events` endpoint accepts filters, pagination, and an `includes` parameter to attach related data (profile, meta, properties, geo, device, referrer).
+
+### Copying events and following new ones
+
+Use `/export/events/changes` when you need every event of a project in your own system. Page numbers on `/export/events` drift while new events arrive. This endpoint does not.
+
+| Query | Description |
+|-------|-------------|
+| `projectId` | The project. A `read` client can leave it out |
+| `after` | The `next` value of the last page you stored. Leave it out to start from the oldest event |
+| `limit` | Events per page. Default `1000`, max `5000` |
+| `from` | Only events with `created_at` at or after this ISO 8601 time. Optional |
+| `to` | Only events with `created_at` before this ISO 8601 time. Optional |
+
+```json
+{
+  "data": [
+    {
+      "id": "0b0f0c1e-6d1c-4c59-9f0a-3d2f1f6f3a11",
+      "name": "screen_view",
+      "created_at": "2026-03-04T05:06:07.089Z",
+      "inserted_at": "2026-03-04T05:06:08.412Z",
+      "profile_id": "user-1",
+      "properties": { "plan": "pro" }
+    }
+  ],
+  "next": "MjAyNi0wMy0wNCAwNTowNjowNy4wODl8MGIwZjBjMWUtNmQxYy00YzU5LTlmMGEtM2QyZjFmNmYzYTEx",
+  "hasMore": true
+}
+```
+
+How to use it:
+
+1. Call it with no `after`. Store the events, then store `next`.
+2. While `hasMore` is `true`, call it again with `after` set to the stored `next`.
+3. When `hasMore` is `false` you have caught up. Keep `next` and call again later, for example every few minutes.
+
+Things to know:
+
+- Events come in `created_at` order, the time the event happened. Events with the same time come in `id` order.
+- `next` is always set. When a page is empty it equals the `after` you sent.
+- Treat `next` as an opaque string. Do not build or change it.
+- Each event has all stored fields: `id`, `name`, `project_id`, `device_id`, `profile_id`, `session_id`, `created_at`, `inserted_at`, `imported_at`, `properties`, `groups`, `revenue`, `sdk_name`, `sdk_version`, `path`, `origin`, `referrer`, `referrer_name`, `referrer_type`, `duration`, `country`, `city`, `region`, `longitude`, `latitude`, `os`, `os_version`, `browser`, `browser_version`, `device`, `brand`, `model`. Times are ISO 8601 in UTC with milliseconds.
+- Use the event `id` to drop repeats when you read a time range again.
+
+#### The cursor alone misses late events
+
+The cursor only moves forward in `created_at`. An event can be stored with a `created_at` that your cursor has already passed:
+
+- a phone was offline and sends an event hours or days late,
+- an import adds old events,
+- OpenPanel writes events in batches, so an event of a few seconds ago can show up after a newer one.
+
+The cursor never returns such an event. To find them, compare counts per day:
+
+1. Call `/export/events/summary` with `startDate` and `endDate` for the days you want to check.
+2. Compare each day's `count` with the number of events you hold for that UTC day.
+3. For a day that differs, read it again: call `/export/events/changes` with `from` set to the start of the day and `to` set to the start of the next day, with no `after`, and follow `next` until `hasMore` is `false`. Do not store this `next` as your main cursor.
+
+Run this check on a schedule, for example every night for the last days. You can also set `to` a few minutes in the past on your normal calls, so fewer fresh events land behind the cursor.
+
+### Checking a copy
+
+`/export/events/summary` returns the counts you need to check a copy against OpenPanel.
+
+| Query | Description |
+|-------|-------------|
+| `projectId` | The project. A `read` client can leave it out |
+| `startDate` | First UTC day of `days`, as `YYYY-MM-DD`. Optional |
+| `endDate` | Last UTC day of `days`, as `YYYY-MM-DD`. Optional |
+
+```json
+{
+  "project": { "id": "my-project", "name": "My project" },
+  "totalCount": 6,
+  "firstEventAt": "2026-03-01T00:00:00.000Z",
+  "lastEventAt": "2026-03-04T18:30:00.000Z",
+  "days": [
+    { "date": "2026-03-01", "count": 2 },
+    { "date": "2026-03-02", "count": 1 },
+    { "date": "2026-03-04", "count": 3 }
+  ]
+}
+```
+
+`totalCount`, `firstEventAt` and `lastEventAt` cover the whole project. `days` counts events by the UTC day of `created_at`, is exact, and only lists days that have events. A day with no events is not in the list, so treat a missing day as zero.
 
 ### Chart series
 
