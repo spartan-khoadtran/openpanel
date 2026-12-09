@@ -1,0 +1,271 @@
+/**
+ * The event feed against real rows in the isolated ClickHouse test database.
+ *
+ * Seeded rows of the project, in (created_at, id) order:
+ *
+ *   03-01 10:00:00.000  3 rows, one per second
+ *   03-01 12:00:00.500  23 rows in one millisecond (an import)
+ *   03-02 00:00:00.000  1 row on the day edge
+ *   03-02 08:00:00.000  2 rows in one millisecond
+ *   03-03 09:00:00.000  4 rows, one per minute
+ */
+
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { createClient } from '@openpanel/db/src/clickhouse/client';
+import { TEST_CLICKHOUSE_URL } from '../../../../../../test/databases';
+import { recordingLogger } from '../../../../test/service-deps';
+import type { ServiceDeps } from '../../../services';
+import {
+  decodeChangesCursor,
+  type EventChangesInput,
+  type EventChangesPage,
+  encodeChangesCursor,
+  getEventChanges,
+} from './event-changes';
+
+const PROJECT_ID = 'test-export-changes';
+const OTHER_PROJECT_ID = 'test-export-changes-other';
+const IMPORT_MILLISECOND = '2026-03-01 12:00:00.500';
+const IMPORT_ROWS = 23;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+const client = createClient({ url: TEST_CLICKHOUSE_URL });
+const deps = {
+  ch: client,
+  logger: recordingLogger(),
+} as unknown as ServiceDeps;
+
+interface SeedRow {
+  id: string;
+  project_id: string;
+  name: string;
+  created_at: string;
+  inserted_at: string;
+  properties: Record<string, string>;
+}
+
+function row(createdAt: string, projectId = PROJECT_ID): SeedRow {
+  return {
+    id: crypto.randomUUID(),
+    project_id: projectId,
+    name: 'screen_view',
+    created_at: createdAt,
+    // Stored long after the event time, like an event a phone sent late.
+    inserted_at: '2026-03-09 00:00:00.000',
+    properties: { plan: 'pro' },
+  };
+}
+
+const ROWS: SeedRow[] = [
+  row('2026-03-01 10:00:00.000'),
+  row('2026-03-01 10:00:01.000'),
+  row('2026-03-01 10:00:02.000'),
+  ...Array.from({ length: IMPORT_ROWS }, () => row(IMPORT_MILLISECOND)),
+  row('2026-03-02 00:00:00.000'),
+  row('2026-03-02 08:00:00.000'),
+  row('2026-03-02 08:00:00.000'),
+  row('2026-03-03 09:00:00.000'),
+  row('2026-03-03 09:01:00.000'),
+  row('2026-03-03 09:02:00.000'),
+  row('2026-03-03 09:03:00.000'),
+];
+
+const toIso = (createdAt: string) => `${createdAt.replace(' ', 'T')}Z`;
+const key = (createdAt: string, id: string) => `${createdAt}|${id}`;
+const EXPECTED_KEYS = ROWS.map((seeded) =>
+  key(toIso(seeded.created_at), seeded.id)
+).sort();
+
+async function deleteRows() {
+  await client.command({
+    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}')`,
+  });
+}
+
+async function readAll(
+  limit: number,
+  bounds: Pick<EventChangesInput, 'from' | 'to'> = {}
+): Promise<EventChangesPage[]> {
+  const pages: EventChangesPage[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await getEventChanges(deps, {
+      projectId: PROJECT_ID,
+      after: after ? (decodeChangesCursor(after) ?? undefined) : undefined,
+      limit,
+      ...bounds,
+    });
+    pages.push(page);
+    after = page.next;
+    if (!page.hasMore) {
+      return pages;
+    }
+  }
+}
+
+const keysOf = (pages: EventChangesPage[]) =>
+  pages.flatMap((page) =>
+    page.data.map((event) => key(event.created_at, event.id))
+  );
+
+beforeAll(async () => {
+  const { bootstrapTestDatabases } = await import(
+    '../../../../../../test/bootstrap-databases'
+  );
+  await bootstrapTestDatabases();
+  await deleteRows();
+  await client.insert({
+    table: 'events',
+    values: [...ROWS, row('2026-03-01 12:00:00.500', OTHER_PROJECT_ID)],
+    format: 'JSONEachRow',
+  });
+});
+
+afterAll(async () => {
+  await deleteRows();
+  await client.close();
+});
+
+test('a walk returns every row once, in (created_at, id) order, for any page size', async () => {
+  for (const limit of [1, 2, 3, 5, 7, 22, 23, 24, 33, 34, 100]) {
+    const pages = await readAll(limit);
+
+    expect(keysOf(pages)).toEqual(EXPECTED_KEYS);
+    expect(pages.slice(0, -1).every((page) => page.data.length === limit)).toBe(
+      true
+    );
+  }
+});
+
+test('one millisecond with more rows than a page holds is walked exactly', async () => {
+  const pages = await readAll(5);
+  const importIds = pages
+    .flatMap((page) => page.data)
+    .filter((event) => event.created_at === toIso(IMPORT_MILLISECOND))
+    .map((event) => event.id);
+
+  expect(importIds.length).toBe(IMPORT_ROWS);
+  expect(importIds).toEqual([...importIds].sort());
+  expect(new Set(importIds).size).toBe(IMPORT_ROWS);
+  // 3 rows, then 23 in one millisecond: pages 2 to 5 are all inside it.
+  for (const page of pages.slice(1, 5)) {
+    expect(
+      page.data.every((event) => event.created_at === toIso(IMPORT_MILLISECOND))
+    ).toBe(true);
+  }
+});
+
+test('hasMore is false on the page that ends on the last row', async () => {
+  const pages = await readAll(ROWS.length);
+
+  expect(pages.length).toBe(1);
+  expect(pages[0]!.data.length).toBe(ROWS.length);
+});
+
+test('from and to read one UTC day, to is exclusive', async () => {
+  const day = {
+    from: new Date('2026-03-01T00:00:00.000Z'),
+    to: new Date('2026-03-02T00:00:00.000Z'),
+  };
+
+  for (const limit of [4, 100]) {
+    const keys = keysOf(await readAll(limit, day));
+
+    expect(keys).toEqual(
+      EXPECTED_KEYS.filter((seeded) => seeded.startsWith('2026-03-01'))
+    );
+    expect(keys.length).toBe(3 + IMPORT_ROWS);
+  }
+});
+
+test('from is inclusive', async () => {
+  const keys = keysOf(
+    await readAll(100, { from: new Date('2026-03-02T00:00:00.000Z') })
+  );
+
+  expect(keys).toEqual(
+    EXPECTED_KEYS.filter((seeded) => seeded >= '2026-03-02')
+  );
+});
+
+test('a day with no rows returns an empty page', async () => {
+  const pages = await readAll(100, {
+    from: new Date('2026-03-05T00:00:00.000Z'),
+    to: new Date('2026-03-06T00:00:00.000Z'),
+  });
+
+  expect(pages.length).toBe(1);
+  expect(pages[0]!.data).toEqual([]);
+});
+
+test('a page after the last row is empty and returns the same cursor', async () => {
+  const last = (await readAll(100)).at(-1)!;
+
+  const page = await getEventChanges(deps, {
+    projectId: PROJECT_ID,
+    after: decodeChangesCursor(last.next) ?? undefined,
+    limit: 100,
+  });
+
+  expect(page).toEqual({ data: [], next: last.next, hasMore: false });
+});
+
+test('a row stored later with a newer created_at is found from the old cursor', async () => {
+  const caughtUp = (await readAll(100)).at(-1)!;
+  const newRow = row('2026-03-04 00:00:00.000');
+  await client.insert({
+    table: 'events',
+    values: [newRow],
+    format: 'JSONEachRow',
+  });
+
+  const page = await getEventChanges(deps, {
+    projectId: PROJECT_ID,
+    after: decodeChangesCursor(caughtUp.next) ?? undefined,
+    limit: 100,
+  });
+  await client.command({
+    query: `DELETE FROM events WHERE id = '${newRow.id}'`,
+  });
+
+  expect(page.data.map((event) => event.id)).toEqual([newRow.id]);
+});
+
+test('a project with no rows returns an empty page and a usable cursor', async () => {
+  const page = await getEventChanges(deps, {
+    projectId: 'test-export-changes-empty',
+    limit: 100,
+  });
+
+  expect(page.data).toEqual([]);
+  expect(page.hasMore).toBe(false);
+  expect(decodeChangesCursor(page.next)).not.toBeNull();
+});
+
+test('an event carries ISO times, inserted_at and its properties', async () => {
+  const [first] = (await readAll(1))[0]!.data;
+
+  expect(first!.id).toBe(ROWS[0]!.id);
+  expect(first!.created_at).toBe('2026-03-01T10:00:00.000Z');
+  expect(first!.created_at).toMatch(ISO_TIME);
+  expect(first!.inserted_at).toBe('2026-03-09T00:00:00.000Z');
+  expect(first!.imported_at).toBeNull();
+  expect(first!.properties).toEqual({ plan: 'pro' });
+  expect(first!.project_id).toBe(PROJECT_ID);
+  expect(first!.duration).toBe(0);
+  expect(first!.country).toBe('');
+});
+
+test('the cursor survives a round trip and rejects anything else', () => {
+  const cursor = {
+    createdAt: '2026-03-04 05:06:07.089',
+    eventId: '0b0f0c1e-6d1c-4c59-9f0a-3d2f1f6f3a11',
+  };
+
+  expect(decodeChangesCursor(encodeChangesCursor(cursor))).toEqual(cursor);
+  expect(decodeChangesCursor('not-a-cursor')).toBeNull();
+  expect(decodeChangesCursor('')).toBeNull();
+  expect(
+    decodeChangesCursor(Buffer.from('2026-03-04|x').toString('base64url'))
+  ).toBeNull();
+});
