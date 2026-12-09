@@ -83,10 +83,12 @@ import {
   getEventSummary,
   SUMMARY_MAX_DAYS,
 } from './src/event-summary';
+import { isValidCreatedAt } from './src/event-time-range';
 
 const EXPORT_TAGS = ['Export'];
 const INSIGHTS_TAGS = ['Insights'];
 const UTC_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const OUTSIDE_VALID_TIME = 'Use a time from 1970-01-01 to 2149-06-06';
 const CLIENT_ALLOW: { allow: ClientType[]; label: 'Export' } = {
   allow: ['read', 'root'],
   label: 'Export',
@@ -158,7 +160,8 @@ const zIsoTime = z
   .refine((value) => !Number.isNaN(Date.parse(value)), {
     message: 'Use an ISO 8601 time',
   })
-  .transform((value) => new Date(value));
+  .transform((value) => new Date(value))
+  .refine(isValidCreatedAt, { message: OUTSIDE_VALID_TIME });
 
 const zExportEventChanges = z.object({
   project_id: z.string().optional(),
@@ -181,6 +184,9 @@ const zUtcDay = z
   .regex(UTC_DAY, 'Use YYYY-MM-DD')
   .refine((day) => !Number.isNaN(Date.parse(`${day}T00:00:00.000Z`)), {
     message: 'Not a real date',
+  })
+  .refine((day) => isValidCreatedAt(new Date(`${day}T00:00:00.000Z`)), {
+    message: OUTSIDE_VALID_TIME,
   });
 
 const zExportEventSummary = z

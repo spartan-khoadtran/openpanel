@@ -436,3 +436,18 @@ test('the cursor survives a round trip and rejects anything else', () => {
     decodeChangesCursor(Buffer.from('2026-03-04|x').toString('base64url'))
   ).toBeNull();
 });
+
+test('a cursor with a time that is not real or not in the valid range is rejected', () => {
+  const eventId = '0b0f0c1e-6d1c-4c59-9f0a-3d2f1f6f3a11';
+  const cursorAt = (createdAt: string) =>
+    decodeChangesCursor(encodeChangesCursor({ createdAt, eventId }));
+
+  expect(cursorAt('1970-01-01 00:00:00.000')).not.toBeNull();
+  expect(cursorAt('2149-06-06 23:59:59.999')).not.toBeNull();
+  expect(cursorAt('1969-12-31 23:59:59.999')).toBeNull();
+  expect(cursorAt('2149-06-07 00:00:00.000')).toBeNull();
+  expect(cursorAt('9999-01-01 00:00:00.000')).toBeNull();
+  expect(cursorAt('0000-01-01 00:00:00.000')).toBeNull();
+  expect(cursorAt('2026-02-30 00:00:00.000')).toBeNull();
+  expect(cursorAt('2026-03-01 24:00:00.000')).toBeNull();
+});

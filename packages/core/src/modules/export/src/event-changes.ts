@@ -6,7 +6,11 @@ import {
   convertClickhouseDateToJs,
   formatClickhouseDateTime64,
 } from '../../event/src/dates';
-import { MIN_CREATED_AT, validCreatedAt } from './event-time-range';
+import {
+  isValidCreatedAt,
+  MIN_CREATED_AT,
+  validCreatedAt,
+} from './event-time-range';
 import { FEED_QUERY_SECONDS, withQueryTimeout } from './query-limits';
 
 export const CHANGES_DEFAULT_LIMIT = 1000;
@@ -99,6 +103,17 @@ export function encodeChangesCursor(cursor: ChangesCursor): string {
   ).toString('base64url');
 }
 
+/** A real time inside the valid range, written the way ClickHouse returns it. */
+function isCursorTime(createdAt: string): boolean {
+  if (!CURSOR_TIMESTAMP.test(createdAt)) {
+    return false;
+  }
+  const time = convertClickhouseDateToJs(createdAt);
+  return (
+    isValidCreatedAt(time) && formatClickhouseDateTime64(time) === createdAt
+  );
+}
+
 /** `null` when the string is not a cursor this endpoint made. */
 export function decodeChangesCursor(value: string): ChangesCursor | null {
   const [createdAt, eventId, ...rest] = Buffer.from(value, 'base64url')
@@ -108,9 +123,8 @@ export function decodeChangesCursor(value: string): ChangesCursor | null {
     rest.length === 0 &&
     createdAt !== undefined &&
     eventId !== undefined &&
-    CURSOR_TIMESTAMP.test(createdAt) &&
-    (eventId === '' || UUID.test(eventId)) &&
-    !Number.isNaN(convertClickhouseDateToJs(createdAt).getTime());
+    isCursorTime(createdAt) &&
+    (eventId === '' || UUID.test(eventId));
   return isCursor ? { createdAt, eventId } : null;
 }
 
