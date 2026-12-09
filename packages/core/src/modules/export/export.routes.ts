@@ -78,7 +78,11 @@ import {
   decodeChangesCursor,
   getEventChanges,
 } from './src/event-changes';
-import { getEventSummary } from './src/event-summary';
+import {
+  daysInRange,
+  getEventSummary,
+  SUMMARY_MAX_DAYS,
+} from './src/event-summary';
 
 const EXPORT_TAGS = ['Export'];
 const INSIGHTS_TAGS = ['Insights'];
@@ -179,12 +183,27 @@ const zUtcDay = z
     message: 'Not a real date',
   });
 
-const zExportEventSummary = z.object({
-  project_id: z.string().optional(),
-  projectId: z.string().optional(),
-  startDate: zUtcDay.optional(),
-  endDate: zUtcDay.optional(),
-});
+const zExportEventSummary = z
+  .object({
+    project_id: z.string().optional(),
+    projectId: z.string().optional(),
+    startDate: zUtcDay.optional(),
+    endDate: zUtcDay.optional(),
+  })
+  .refine(
+    ({ startDate, endDate }) =>
+      !(startDate && endDate) || daysInRange(startDate, endDate) >= 1,
+    { message: 'endDate is before startDate', path: ['endDate'] }
+  )
+  .refine(
+    ({ startDate, endDate }) =>
+      !(startDate && endDate) ||
+      daysInRange(startDate, endDate) <= SUMMARY_MAX_DAYS,
+    {
+      message: `The range may hold ${SUMMARY_MAX_DAYS} days at most`,
+      path: ['endDate'],
+    }
+  );
 
 const zExportChartSeriesItem = z.object({
   name: z.string(),
@@ -342,7 +361,7 @@ export const exportRoutes = defineRoutes((app) =>
         detail: {
           tags: EXPORT_TAGS,
           description:
-            'Event counts of a project: the total, the first and last event time, and the count per UTC day.',
+            'Event counts of a project: the stored row total, the first and last event time, and the distinct event ids per UTC day. The day range holds 400 days at most and defaults to the last 400 days.',
         },
       }
     )
