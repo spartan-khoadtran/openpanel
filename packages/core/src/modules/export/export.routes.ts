@@ -72,9 +72,17 @@ import {
   resolveInsightsDateRange,
   resolveInsightsProjectId,
 } from './export.service';
+import {
+  CHANGES_DEFAULT_LIMIT,
+  CHANGES_MAX_LIMIT,
+  decodeChangesCursor,
+  getEventChanges,
+} from './src/event-changes';
+import { getEventSummary } from './src/event-summary';
 
 const EXPORT_TAGS = ['Export'];
 const INSIGHTS_TAGS = ['Insights'];
+const UTC_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const CLIENT_ALLOW: { allow: ClientType[]; label: 'Export' } = {
   allow: ['read', 'root'],
   label: 'Export',
@@ -139,6 +147,43 @@ const zExportEvents = z.object({
       return arg;
     }, z.array(z.string()))
     .optional(),
+});
+
+const zIsoTime = z
+  .string()
+  .refine((value) => !Number.isNaN(Date.parse(value)), {
+    message: 'Use an ISO 8601 time',
+  })
+  .transform((value) => new Date(value));
+
+const zExportEventChanges = z.object({
+  project_id: z.string().optional(),
+  projectId: z.string().optional(),
+  // The query string hook turns a cursor that looks like a number into one.
+  after: z.coerce.string().optional(),
+  from: zIsoTime.optional(),
+  to: zIsoTime.optional(),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(CHANGES_MAX_LIMIT)
+    .optional()
+    .default(CHANGES_DEFAULT_LIMIT),
+});
+
+const zUtcDay = z
+  .string()
+  .regex(UTC_DAY, 'Use YYYY-MM-DD')
+  .refine((day) => !Number.isNaN(Date.parse(`${day}T00:00:00.000Z`)), {
+    message: 'Not a real date',
+  });
+
+const zExportEventSummary = z.object({
+  project_id: z.string().optional(),
+  projectId: z.string().optional(),
+  startDate: zUtcDay.optional(),
+  endDate: zUtcDay.optional(),
 });
 
 const zExportChartSeriesItem = z.object({
@@ -244,6 +289,60 @@ export const exportRoutes = defineRoutes((app) =>
           tags: EXPORT_TAGS,
           description:
             'Export a paginated list of raw events with optional filtering by date, profile, and event type.',
+        },
+      }
+    )
+    .get(
+      '/export/events/changes',
+      async ({ query, client, ctx }) => {
+        const resolved = await resolveExportProjectId(ctx, client, query);
+        if (!resolved.ok) {
+          throw new HttpError(resolved.message, { status: resolved.status });
+        }
+        const after = query.after
+          ? decodeChangesCursor(query.after)
+          : undefined;
+        if (after === null) {
+          throw new HttpError('after is not a valid cursor', { status: 400 });
+        }
+        return getEventChanges(ctx, {
+          projectId: resolved.projectId,
+          after,
+          limit: query.limit,
+          from: query.from,
+          to: query.to,
+        });
+      },
+      {
+        clientAuth: CLIENT_ALLOW,
+        query: zExportEventChanges,
+        detail: {
+          tags: EXPORT_TAGS,
+          description:
+            'Read the events of a project in created_at order, page by page, with a cursor. Made to copy all events and then follow new ones.',
+        },
+      }
+    )
+    .get(
+      '/export/events/summary',
+      async ({ query, client, ctx }) => {
+        const resolved = await resolveExportProjectId(ctx, client, query);
+        if (!resolved.ok) {
+          throw new HttpError(resolved.message, { status: resolved.status });
+        }
+        return getEventSummary(ctx, {
+          projectId: resolved.projectId,
+          startDate: query.startDate,
+          endDate: query.endDate,
+        });
+      },
+      {
+        clientAuth: CLIENT_ALLOW,
+        query: zExportEventSummary,
+        detail: {
+          tags: EXPORT_TAGS,
+          description:
+            'Event counts of a project: the total, the first and last event time, and the count per UTC day.',
         },
       }
     )
