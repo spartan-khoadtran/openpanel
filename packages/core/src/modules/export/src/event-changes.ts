@@ -153,8 +153,8 @@ const millisecondBefore = (time: Date | number): string =>
   formatClickhouseDateTime64(new Date(new Date(time).getTime() - 1));
 
 /**
- * Keys of one millisecond after `afterId`, in id order. A point read on the
- * sort key.
+ * Distinct keys of one millisecond after `afterId`, in id order. A point read
+ * on the sort key.
  *
  * The id is compared as text so the order is the same here, in the cursor and
  * in JavaScript. ClickHouse orders a UUID value in a different way.
@@ -171,7 +171,7 @@ async function queryMillisecondKeys(
   const rows = await chQuery<EventKeyRow>(
     deps,
     sql`
-      SELECT created_at, toString(id) AS event_id
+      SELECT DISTINCT created_at, toString(id) AS event_id
       FROM events
       WHERE ${inBounds(input)}
         AND created_at = ${sql.dateTime64(createdAt)}
@@ -185,7 +185,8 @@ async function queryMillisecondKeys(
 
 /**
  * Keys after one millisecond and before `windowEnd`, in `created_at` order.
- * Keys of the same millisecond come in any order.
+ * Keys of the same millisecond come in any order, and a key comes once per
+ * stored row.
  *
  * The ORDER BY is a prefix of the table sort key, so ClickHouse reads in
  * order and stops after `take` rows. Adding the id to the ORDER BY makes it
@@ -288,7 +289,9 @@ function windowEndAfter(
 }
 
 /**
- * The next `take` keys after the cursor, in (created_at, id) order.
+ * The next `take` distinct keys after the cursor, in (created_at, id) order.
+ * An event stored in two rows gives one key, so a page never ends between the
+ * two rows.
  *
  * Time windows keep the ordered read on the parts near the cursor. With no
  * window ClickHouse opens every part after the cursor. A window starts at one
@@ -334,7 +337,7 @@ async function queryNextKeys(
     const rows = await queryKeysInWindow(deps, input, after, windowEnd, want);
     const isWindowRead = rows.length < want;
     if (isWindowRead) {
-      keys.push(...rows.sort(byCreatedAtThenId));
+      keys.push(...distinctInOrder(rows));
       if (!windowEnd) {
         break;
       }
@@ -345,9 +348,7 @@ async function queryNextKeys(
     // The limit may cut the last millisecond anywhere, and its keys came in no
     // fixed order. Read that millisecond again, in id order.
     const cutAt = rows.at(-1)!.created_at;
-    keys.push(
-      ...rows.filter((row) => row.created_at < cutAt).sort(byCreatedAtThenId)
-    );
+    keys.push(...distinctInOrder(rows.filter((row) => row.created_at < cutAt)));
     keys.push(
       ...(await queryMillisecondKeys(
         deps,
@@ -366,7 +367,7 @@ const keyOf = (createdAt: string, id: string): string => `${createdAt}|${id}`;
 
 /**
  * One page of the events of a project, in (created_at, id) order, strictly
- * after the cursor.
+ * after the cursor. An event stored in more than one row is returned once.
  *
  * Two phases. The first reads only the keys `(created_at, id)` of the page, in
  * order. The second reads the full rows between the first and the last key.
@@ -397,16 +398,27 @@ export async function getEventChanges(
   const inPage = new Set(keys.map((key) => keyOf(key.created_at, key.id)));
   const rows = await queryRowsBetween(deps, input, first, last);
   return {
-    data: rows
-      .filter((row) => inPage.has(keyOf(row.created_at, row.id)))
-      .sort(byCreatedAtThenId)
-      .map(toExportedEvent),
+    data: distinctInOrder(
+      rows.filter((row) => inPage.has(keyOf(row.created_at, row.id)))
+    ).map(toExportedEvent),
     next: encodeChangesCursor({
       createdAt: last.created_at,
       eventId: last.id,
     }),
     hasMore: found.length > limit,
   };
+}
+
+/** One item per (created_at, id), sorted. O(n log n) time, n = items. */
+function distinctInOrder<T extends EventKey>(items: T[]): T[] {
+  return items.sort(byCreatedAtThenId).filter((item, index, sorted) => {
+    const previous = sorted[index - 1];
+    return !(
+      previous &&
+      previous.created_at === item.created_at &&
+      previous.id === item.id
+    );
+  });
 }
 
 function byCreatedAtThenId(a: EventKey, b: EventKey): number {
