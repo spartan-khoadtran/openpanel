@@ -15,9 +15,12 @@ const CURSOR_SEPARATOR = '|';
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-// With more threads ClickHouse reads ahead in every stream and a page scans
-// most of the project. One stream stops after the first blocks.
-const IN_ORDER_READ = { max_threads: 1 } as const;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WINDOW_GROWTH = 4;
+// One stream stops after the first blocks. More streams read ahead in every
+// part. One granule per block keeps the read per part small.
+const IN_ORDER_KEY_READ = { max_threads: 1, max_block_size: '8192' } as const;
+const ROW_READ = { max_threads: 2 } as const;
 
 export interface ChangesCursor {
   /** `YYYY-MM-DD HH:mm:ss.SSS` in UTC. */
@@ -131,8 +134,26 @@ function inBounds(input: EventChangesInput): SqlFragment {
   return sql`project_id = ${sql.string(input.projectId)} ${from} ${to}`;
 }
 
+interface EventKey {
+  /** `YYYY-MM-DD HH:mm:ss.SSS` in UTC. */
+  created_at: string;
+  /** Lower case UUID text. */
+  id: string;
+}
+
+interface EventKeyRow {
+  created_at: string;
+  event_id: string;
+}
+
+const toEventKeys = (rows: EventKeyRow[]): EventKey[] =>
+  rows.map((row) => ({ created_at: row.created_at, id: row.event_id }));
+
+const millisecondBefore = (time: Date | number): string =>
+  formatClickhouseDateTime64(new Date(new Date(time).getTime() - 1));
+
 /**
- * Rows of one millisecond after `afterId`, in id order. A point read on the
+ * Keys of one millisecond after `afterId`, in id order. A point read on the
  * sort key.
  *
  * The id is compared as text so the order is the same here, in the cursor and
@@ -140,127 +161,255 @@ function inBounds(input: EventChangesInput): SqlFragment {
  *
  * O(k) time, k = rows of the project in that millisecond.
  */
-function queryMillisecond(
+async function queryMillisecondKeys(
   deps: ServiceDeps,
   input: EventChangesInput,
   createdAt: string,
   afterId: string,
   take: number
-): Promise<ExportedEvent[]> {
-  return chQuery<ExportedEvent>(
+): Promise<EventKey[]> {
+  const rows = await chQuery<EventKeyRow>(
     deps,
     sql`
-      SELECT ${COLUMNS}
+      SELECT created_at, toString(id) AS event_id
       FROM events
       WHERE ${inBounds(input)}
         AND created_at = ${sql.dateTime64(createdAt)}
         AND toString(id) > ${sql.string(afterId)}
-      ORDER BY toString(id)
+      ORDER BY event_id
       LIMIT ${sql.uint64(take)}
     `
   );
+  return toEventKeys(rows);
 }
 
 /**
- * Rows after one millisecond, in `created_at` order. Rows of the same
- * millisecond come in any order.
+ * Keys after one millisecond and before `windowEnd`, in `created_at` order.
+ * Keys of the same millisecond come in any order.
  *
  * The ORDER BY is a prefix of the table sort key, so ClickHouse reads in
  * order and stops after `take` rows. Adding the id to the ORDER BY makes it
- * read every row after the cursor (measured on 26.1), so ties are handled by
- * `queryMillisecond`.
+ * read every row after the cursor, so ties are handled by
+ * `queryMillisecondKeys`. Only the key columns are read, so the cost does not
+ * depend on lazy materialization.
  *
- * O(take) time and space, plus one read block.
+ * O(take + g * p) rows, g = 8192 (one granule), p = parts that hold rows of
+ * the project inside the window.
  */
-function queryAfterMillisecond(
+async function queryKeysInWindow(
   deps: ServiceDeps,
   input: EventChangesInput,
-  createdAt: string,
+  after: string,
+  windowEnd: Date | null,
   take: number
+): Promise<EventKey[]> {
+  const beforeWindowEnd = windowEnd
+    ? sql`AND created_at < ${sql.dateTime64(formatClickhouseDateTime64(windowEnd))}`
+    : sql.empty;
+  const rows = await chQuery<EventKeyRow>(
+    deps,
+    sql`
+      SELECT created_at, toString(id) AS event_id
+      FROM events
+      WHERE ${inBounds(input)}
+        AND created_at > ${sql.dateTime64(after)} ${beforeWindowEnd}
+      ORDER BY toDate(created_at), created_at
+      LIMIT ${sql.uint64(take)}
+    `,
+    IN_ORDER_KEY_READ
+  );
+  return toEventKeys(rows);
+}
+
+/** One granule of `created_at` per part of the project: O(g * p) rows. */
+async function queryFirstCreatedAt(
+  deps: ServiceDeps,
+  input: EventChangesInput
+): Promise<string | null> {
+  const rows = await chQuery<{ created_at: string }>(
+    deps,
+    sql`
+      SELECT created_at
+      FROM events
+      WHERE ${inBounds(input)}
+      ORDER BY toDate(created_at), created_at
+      LIMIT 1
+    `,
+    IN_ORDER_KEY_READ
+  );
+  return rows[0]?.created_at ?? null;
+}
+
+/**
+ * Full rows between two keys, both inclusive, in no fixed order. A range read
+ * on the sort key with no sort and no limit.
+ *
+ * O(n + g * p) rows, n = rows between the keys, g = 8192, p = parts that hold
+ * rows of the project between the two times.
+ */
+function queryRowsBetween(
+  deps: ServiceDeps,
+  input: EventChangesInput,
+  first: EventKey,
+  last: EventKey
 ): Promise<ExportedEvent[]> {
+  const firstAt = sql.dateTime64(first.created_at);
+  const lastAt = sql.dateTime64(last.created_at);
   return chQuery<ExportedEvent>(
     deps,
     sql`
       SELECT ${COLUMNS}
       FROM events
       WHERE ${inBounds(input)}
-        AND created_at > ${sql.dateTime64(createdAt)}
-      ORDER BY toDate(created_at), created_at
-      LIMIT ${sql.uint64(take)}
+        AND created_at >= ${firstAt}
+        AND created_at <= ${lastAt}
+        AND (created_at, toString(id)) >= (${firstAt}, ${sql.string(first.id)})
+        AND (created_at, toString(id)) <= (${lastAt}, ${sql.string(last.id)})
     `,
-    IN_ORDER_READ
+    ROW_READ
   );
 }
 
-function toPage(
-  rows: ExportedEvent[],
-  cursor: ChangesCursor,
-  hasMore: boolean
-): EventChangesPage {
-  const last = rows.at(-1);
-  return {
-    data: rows.map(toExportedEvent),
-    next: encodeChangesCursor(
-      last ? { createdAt: last.created_at, eventId: last.id } : cursor
-    ),
-    hasMore,
-  };
+/**
+ * End of the next time window: the start of a UTC day, `spanDays` after the
+ * day of `after`. `null` when the window would pass `to` or the present, so
+ * the last window has no end of its own.
+ */
+function windowEndAfter(
+  after: string,
+  spanDays: number,
+  to: Date | undefined
+): Date | null {
+  const dayStart =
+    Math.floor(convertClickhouseDateToJs(after).getTime() / DAY_MS) * DAY_MS;
+  const end = dayStart + spanDays * DAY_MS;
+  const lastUsefulEnd = Math.min(to?.getTime() ?? Date.now(), Date.now());
+  return end < lastUsefulEnd ? new Date(end) : null;
 }
+
+/**
+ * The next `take` keys after the cursor, in (created_at, id) order.
+ *
+ * Time windows keep the ordered read on the parts near the cursor. With no
+ * window ClickHouse opens every part after the cursor. A window starts at one
+ * day and grows by 4 while it finds too few rows, so a dense project needs
+ * one window and a sparse one needs O(log d) cheap ones, d = days to the next
+ * rows.
+ *
+ * O(take + k + g * p) rows, k = rows that share the first or the last
+ * millisecond, g = 8192, p = parts that hold rows of the project in the
+ * windows read.
+ */
+async function queryNextKeys(
+  deps: ServiceDeps,
+  input: EventChangesInput,
+  take: number
+): Promise<EventKey[]> {
+  const cursor = input.after;
+  const keys = cursor
+    ? await queryMillisecondKeys(
+        deps,
+        input,
+        cursor.createdAt,
+        cursor.eventId,
+        take
+      )
+    : [];
+
+  const startAt = cursor?.createdAt ?? (await queryFirstCreatedAt(deps, input));
+  if (!startAt) {
+    return keys;
+  }
+  let after = cursor
+    ? startAt
+    : millisecondBefore(convertClickhouseDateToJs(startAt));
+  if (input.from && millisecondBefore(input.from) > after) {
+    after = millisecondBefore(input.from);
+  }
+
+  let spanDays = 1;
+  while (keys.length < take) {
+    const want = take - keys.length;
+    const windowEnd = windowEndAfter(after, spanDays, input.to);
+    const rows = await queryKeysInWindow(deps, input, after, windowEnd, want);
+    const isWindowRead = rows.length < want;
+    if (isWindowRead) {
+      keys.push(...rows.sort(byCreatedAtThenId));
+      if (!windowEnd) {
+        break;
+      }
+      after = millisecondBefore(windowEnd);
+      spanDays *= WINDOW_GROWTH;
+      continue;
+    }
+    // The limit may cut the last millisecond anywhere, and its keys came in no
+    // fixed order. Read that millisecond again, in id order.
+    const cutAt = rows.at(-1)!.created_at;
+    keys.push(
+      ...rows.filter((row) => row.created_at < cutAt).sort(byCreatedAtThenId)
+    );
+    keys.push(
+      ...(await queryMillisecondKeys(
+        deps,
+        input,
+        cutAt,
+        '',
+        take - keys.length
+      ))
+    );
+    after = cutAt;
+  }
+  return keys;
+}
+
+const keyOf = (createdAt: string, id: string): string => `${createdAt}|${id}`;
 
 /**
  * One page of the events of a project, in (created_at, id) order, strictly
  * after the cursor.
  *
- * Three reads at most: the rest of the cursor's millisecond, the rows after
- * it, and the whole last millisecond of the page when the limit cuts it.
+ * Two phases. The first reads only the keys `(created_at, id)` of the page, in
+ * order. The second reads the full rows between the first and the last key.
+ * So the wide columns are read for the rows of the page only, on any
+ * ClickHouse version.
  *
- * O(limit + k) time and space, k = rows that share the first or the last
- * millisecond of the page.
+ * O(limit + k + g * p) rows and O(limit) full rows, k = rows that share the
+ * first or the last millisecond of the page, g = 8192, p = parts that hold
+ * rows of the project in the time windows read.
  */
 export async function getEventChanges(
   deps: ServiceDeps,
   input: EventChangesInput
 ): Promise<EventChangesPage> {
-  const cursor = input.after ?? START_CURSOR;
   const { limit } = input;
-
-  const [sameMillisecond, later] = await Promise.all([
-    queryMillisecond(deps, input, cursor.createdAt, cursor.eventId, limit + 1),
-    queryAfterMillisecond(deps, input, cursor.createdAt, limit + 1),
-  ]);
-
-  if (sameMillisecond.length >= limit) {
-    const hasMore = sameMillisecond.length > limit || later.length > 0;
-    return toPage(sameMillisecond.slice(0, limit), cursor, hasMore);
+  const found = await queryNextKeys(deps, input, limit + 1);
+  const keys = found.slice(0, limit);
+  const first = keys[0];
+  const last = keys.at(-1);
+  if (!(first && last)) {
+    return {
+      data: [],
+      next: encodeChangesCursor(input.after ?? START_CURSOR),
+      hasMore: false,
+    };
   }
 
-  const room = limit - sameMillisecond.length;
-  if (later.length <= room) {
-    const complete = later.sort(byCreatedAtThenId);
-    return toPage([...sameMillisecond, ...complete], cursor, false);
-  }
-
-  // The limit may cut the last millisecond anywhere, and its rows came in no
-  // fixed order. Read that millisecond again, in id order.
-  const cutAt = later[room - 1]!.created_at;
-  const before = later
-    .filter((row) => row.created_at < cutAt)
-    .sort(byCreatedAtThenId);
-  const lastMillisecond = await queryMillisecond(
-    deps,
-    input,
-    cutAt,
-    '',
-    room - before.length
-  );
-  return toPage(
-    [...sameMillisecond, ...before, ...lastMillisecond],
-    cursor,
-    true
-  );
+  const inPage = new Set(keys.map((key) => keyOf(key.created_at, key.id)));
+  const rows = await queryRowsBetween(deps, input, first, last);
+  return {
+    data: rows
+      .filter((row) => inPage.has(keyOf(row.created_at, row.id)))
+      .sort(byCreatedAtThenId)
+      .map(toExportedEvent),
+    next: encodeChangesCursor({
+      createdAt: last.created_at,
+      eventId: last.id,
+    }),
+    hasMore: found.length > limit,
+  };
 }
 
-function byCreatedAtThenId(a: ExportedEvent, b: ExportedEvent): number {
+function byCreatedAtThenId(a: EventKey, b: EventKey): number {
   if (a.created_at !== b.created_at) {
     return a.created_at < b.created_at ? -1 : 1;
   }

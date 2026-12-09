@@ -25,14 +25,23 @@ import {
 
 const PROJECT_ID = 'test-export-changes';
 const OTHER_PROJECT_ID = 'test-export-changes-other';
+const SPARSE_PROJECT_ID = 'test-export-changes-sparse';
 const IMPORT_MILLISECOND = '2026-03-01 12:00:00.500';
 const IMPORT_ROWS = 23;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 const client = createClient({ url: TEST_CLICKHOUSE_URL });
+const queries: string[] = [];
 const deps = {
   ch: client,
-  logger: recordingLogger(),
+  logger: {
+    ...recordingLogger(),
+    info: (line: { query?: string }) => {
+      if (line.query) {
+        queries.push(line.query);
+      }
+    },
+  },
 } as unknown as ServiceDeps;
 
 interface SeedRow {
@@ -70,6 +79,18 @@ const ROWS: SeedRow[] = [
   row('2026-03-03 09:03:00.000'),
 ];
 
+// Far apart, so the walk has to cross empty months and years. The last row is
+// in the future.
+const SPARSE_ROWS: SeedRow[] = [
+  row('2019-05-17 03:04:05.006', SPARSE_PROJECT_ID),
+  row('2019-05-17 03:04:05.006', SPARSE_PROJECT_ID),
+  row('2019-05-21 00:00:00.000', SPARSE_PROJECT_ID),
+  row('2021-12-31 23:59:59.999', SPARSE_PROJECT_ID),
+  row('2022-01-01 00:00:00.000', SPARSE_PROJECT_ID),
+  row('2026-08-09 10:11:12.013', SPARSE_PROJECT_ID),
+  row('2031-02-03 04:05:06.007', SPARSE_PROJECT_ID),
+];
+
 const toIso = (createdAt: string) => `${createdAt.replace(' ', 'T')}Z`;
 const key = (createdAt: string, id: string) => `${createdAt}|${id}`;
 const EXPECTED_KEYS = ROWS.map((seeded) =>
@@ -78,19 +99,20 @@ const EXPECTED_KEYS = ROWS.map((seeded) =>
 
 async function deleteRows() {
   await client.command({
-    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}')`,
+    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}', '${SPARSE_PROJECT_ID}')`,
   });
 }
 
 async function readAll(
   limit: number,
-  bounds: Pick<EventChangesInput, 'from' | 'to'> = {}
+  bounds: Pick<EventChangesInput, 'from' | 'to'> = {},
+  projectId = PROJECT_ID
 ): Promise<EventChangesPage[]> {
   const pages: EventChangesPage[] = [];
   let after: string | undefined;
   for (;;) {
     const page = await getEventChanges(deps, {
-      projectId: PROJECT_ID,
+      projectId,
       after: after ? (decodeChangesCursor(after) ?? undefined) : undefined,
       limit,
       ...bounds,
@@ -116,7 +138,11 @@ beforeAll(async () => {
   await deleteRows();
   await client.insert({
     table: 'events',
-    values: [...ROWS, row('2026-03-01 12:00:00.500', OTHER_PROJECT_ID)],
+    values: [
+      ...ROWS,
+      ...SPARSE_ROWS,
+      row('2026-03-01 12:00:00.500', OTHER_PROJECT_ID),
+    ],
     format: 'JSONEachRow',
   });
 });
@@ -135,6 +161,35 @@ test('a walk returns every row once, in (created_at, id) order, for any page siz
       true
     );
   }
+});
+
+test('rows years apart and a row in the future are all found, for any page size', async () => {
+  const expected = SPARSE_ROWS.map((seeded) =>
+    key(toIso(seeded.created_at), seeded.id)
+  ).sort();
+
+  for (const limit of [1, 2, 3, 6, 7, 100]) {
+    const pages = await readAll(limit, {}, SPARSE_PROJECT_ID);
+
+    expect(keysOf(pages)).toEqual(expected);
+    expect(pages.slice(0, -1).every((page) => page.data.length === limit)).toBe(
+      true
+    );
+  }
+});
+
+test('the ordered reads take only the key columns, and the rows are read with no sort', async () => {
+  queries.length = 0;
+
+  const page = await getEventChanges(deps, { projectId: PROJECT_ID, limit: 5 });
+
+  const ordered = queries.filter((query) => query.includes('ORDER BY'));
+  const wide = queries.filter((query) => query.includes('properties'));
+  expect(page.data.length).toBe(5);
+  expect(ordered.length).toBeGreaterThan(0);
+  expect(ordered.every((query) => !query.includes('properties'))).toBe(true);
+  expect(wide.length).toBe(1);
+  expect(wide[0]).not.toContain('LIMIT');
 });
 
 test('one millisecond with more rows than a page holds is walked exactly', async () => {
