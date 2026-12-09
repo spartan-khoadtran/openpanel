@@ -6,11 +6,11 @@ import {
   convertClickhouseDateToJs,
   formatClickhouseDateTime64,
 } from '../../event/src/dates';
+import { MIN_CREATED_AT, validCreatedAt } from './event-time-range';
 
 export const CHANGES_DEFAULT_LIMIT = 1000;
 export const CHANGES_MAX_LIMIT = 5000;
 
-const EPOCH = '1970-01-01 00:00:00.000';
 const CURSOR_SEPARATOR = '|';
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -80,7 +80,10 @@ export interface EventChangesInput {
   to?: Date;
 }
 
-const START_CURSOR: ChangesCursor = { createdAt: EPOCH, eventId: '' };
+const START_CURSOR: ChangesCursor = {
+  createdAt: MIN_CREATED_AT,
+  eventId: '',
+};
 
 export function encodeChangesCursor(cursor: ChangesCursor): string {
   return Buffer.from(
@@ -131,7 +134,7 @@ function inBounds(input: EventChangesInput): SqlFragment {
   const to = input.to
     ? sql`AND created_at < ${sql.dateTime64(formatClickhouseDateTime64(input.to))}`
     : sql.empty;
-  return sql`project_id = ${sql.string(input.projectId)} ${from} ${to}`;
+  return sql`project_id = ${sql.string(input.projectId)} AND ${validCreatedAt} ${from} ${to}`;
 }
 
 interface EventKey {

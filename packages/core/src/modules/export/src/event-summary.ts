@@ -2,6 +2,7 @@ import { type SqlFragment, sql } from '@openpanel/db/src/clickhouse/sql';
 import { chQuery } from '../../../ch-query';
 import type { ServiceDeps } from '../../../services';
 import { convertClickhouseDateToJs } from '../../event/src/dates';
+import { validCreatedAt } from './event-time-range';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // One stream, so the first and last row are read in sort key order and the
@@ -35,7 +36,7 @@ function inRange(projectId: string, range: TimeRange): SqlFragment {
   const before = range.before
     ? sql`AND created_at < ${sql.dateTime64(range.before)}`
     : sql.empty;
-  return sql`project_id = ${sql.string(projectId)} ${from} ${before}`;
+  return sql`project_id = ${sql.string(projectId)} AND ${validCreatedAt} ${from} ${before}`;
 }
 
 /**
@@ -122,6 +123,8 @@ function startOfUtcDay(day: string, addDays = 0): string {
  * `created_at`, and the distinct event ids per UTC day of `created_at` between
  * `startDate` and `endDate` (both inclusive, both optional).
  *
+ * Rows with a `created_at` outside the valid range are left out of all of it.
+ *
  * The total is a row count from the primary index, so an event stored twice
  * counts twice there. The first and last time are one in-order read each, one
  * block per part. The days cost O(r) time, r = stored rows in the range.
@@ -131,7 +134,7 @@ export async function getEventSummary(
   input: { projectId: string; startDate?: string; endDate?: string },
   distinctChunkRows = DISTINCT_CHUNK_ROWS
 ): Promise<EventSummary> {
-  const projectId = sql.string(input.projectId);
+  const inProject = inRange(input.projectId, { from: null, before: null });
   const dayRange: TimeRange = {
     from: input.startDate ? startOfUtcDay(input.startDate) : null,
     before: input.endDate ? startOfUtcDay(input.endDate, 1) : null,
@@ -144,12 +147,12 @@ export async function getEventSummary(
     }),
     chQuery<{ total: number }>(
       deps,
-      sql`SELECT count() AS total FROM events WHERE project_id = ${projectId}`
+      sql`SELECT count() AS total FROM events WHERE ${inProject}`
     ),
     chQuery<{ created_at: string }>(
       deps,
       sql`
-        SELECT created_at FROM events WHERE project_id = ${projectId}
+        SELECT created_at FROM events WHERE ${inProject}
         ORDER BY toDate(created_at), created_at LIMIT 1
       `,
       IN_ORDER_READ
@@ -157,7 +160,7 @@ export async function getEventSummary(
     chQuery<{ created_at: string }>(
       deps,
       sql`
-        SELECT created_at FROM events WHERE project_id = ${projectId}
+        SELECT created_at FROM events WHERE ${inProject}
         ORDER BY toDate(created_at) DESC, created_at DESC LIMIT 1
       `,
       IN_ORDER_READ
