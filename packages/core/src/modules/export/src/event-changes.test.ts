@@ -28,6 +28,7 @@ const PROJECT_ID = 'test-export-changes';
 const OTHER_PROJECT_ID = 'test-export-changes-other';
 const SPARSE_PROJECT_ID = 'test-export-changes-sparse';
 const REDELIVERED_PROJECT_ID = 'test-export-changes-redelivered';
+const TIME_EDGE_PROJECT_ID = 'test-export-changes-time-edge';
 const IMPORT_MILLISECOND = '2026-03-01 12:00:00.500';
 const IMPORT_ROWS = 23;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -116,6 +117,18 @@ const REDELIVERED_ROWS: SeedRow[] = [
   REDELIVERED_TWICE,
 ];
 
+// toDate(created_at) wraps before 1970-01-01 and after 2149-06-06.
+const TIME_EDGE_VALID_ROWS: SeedRow[] = [
+  row('1970-01-01 00:00:00.000', TIME_EDGE_PROJECT_ID),
+  row('2026-03-01 00:00:00.000', TIME_EDGE_PROJECT_ID),
+  row('2149-06-05 12:00:00.000', TIME_EDGE_PROJECT_ID),
+];
+const TIME_EDGE_ROWS: SeedRow[] = [
+  row('1969-12-31 23:59:59.999', TIME_EDGE_PROJECT_ID),
+  ...TIME_EDGE_VALID_ROWS,
+  row('2150-01-01 00:00:00.000', TIME_EDGE_PROJECT_ID),
+];
+
 const toIso = (createdAt: string) => `${createdAt.replace(' ', 'T')}Z`;
 const key = (createdAt: string, id: string) => `${createdAt}|${id}`;
 const EXPECTED_KEYS = ROWS.map((seeded) =>
@@ -124,7 +137,7 @@ const EXPECTED_KEYS = ROWS.map((seeded) =>
 
 async function deleteRows() {
   await client.command({
-    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}', '${SPARSE_PROJECT_ID}', '${REDELIVERED_PROJECT_ID}')`,
+    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}', '${SPARSE_PROJECT_ID}', '${REDELIVERED_PROJECT_ID}', '${TIME_EDGE_PROJECT_ID}')`,
   });
 }
 
@@ -167,6 +180,7 @@ beforeAll(async () => {
       ...ROWS,
       ...SPARSE_ROWS,
       ...REDELIVERED_ROWS,
+      ...TIME_EDGE_ROWS,
       row('2026-03-01 12:00:00.500', OTHER_PROJECT_ID),
     ],
     format: 'JSONEachRow',
@@ -234,6 +248,36 @@ test('an event stored in more than one row comes once, and the day counts agree'
     { date: '2026-04-02', count: 2 },
   ]);
   expect(summary.totalCount).toBe(REDELIVERED_ROWS.length);
+});
+
+test('rows before 1970 or after 2149-06-06 are in no page and in no count', async () => {
+  const expected = TIME_EDGE_VALID_ROWS.map((seeded) =>
+    key(toIso(seeded.created_at), seeded.id)
+  );
+  const stored = await client.query({
+    query: `SELECT count() AS stored FROM events WHERE project_id = '${TIME_EDGE_PROJECT_ID}'`,
+    format: 'JSONEachRow',
+  });
+
+  for (const limit of [1, 2, 100]) {
+    expect(keysOf(await readAll(limit, {}, TIME_EDGE_PROJECT_ID))).toEqual(
+      expected
+    );
+  }
+  expect(await stored.json()).toEqual([{ stored: TIME_EDGE_ROWS.length }]);
+  expect(
+    await getEventSummary(deps, { projectId: TIME_EDGE_PROJECT_ID })
+  ).toEqual({
+    project: { id: TIME_EDGE_PROJECT_ID, name: 'Feed project' },
+    totalCount: 3,
+    firstEventAt: '1970-01-01T00:00:00.000Z',
+    lastEventAt: '2149-06-05T12:00:00.000Z',
+    days: [
+      { date: '1970-01-01', count: 1 },
+      { date: '2026-03-01', count: 1 },
+      { date: '2149-06-05', count: 1 },
+    ],
+  });
 });
 
 test('the ordered reads take only the key columns, and the rows are read with no sort', async () => {
