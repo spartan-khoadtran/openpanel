@@ -54,6 +54,7 @@ const PAGE: EventChangesPage = {
 };
 const SUMMARY: EventSummary = {
   project: { id: OWN_PROJECT_ID, name: 'Own' },
+  range: { startDate: '2026-03-01', endDate: '2026-03-31' },
   totalCount: 0,
   firstEventAt: null,
   lastEventAt: null,
@@ -86,7 +87,12 @@ mock.module('./src/event-changes', () => ({
   ...actualChanges,
   getEventChanges,
 }));
-mock.module('./src/event-summary', () => ({ getEventSummary }));
+const actualSummary = await import('./src/event-summary');
+mock.module('./src/event-summary', () => ({
+  ...actualSummary,
+  getEventSummary,
+}));
+const { ExportQueryTimeoutError } = await import('./src/query-limits');
 
 let exportRoutes: typeof import('./export.routes').exportRoutes;
 
@@ -256,3 +262,47 @@ test('summary: a date that is not YYYY-MM-DD is refused', async () => {
   expect(response.status).toBe(422);
   expect(getEventSummary).not.toHaveBeenCalled();
 });
+
+test('summary: a range of 400 days is read, a longer one is refused', async () => {
+  const atMax = await get(
+    '/export/events/summary?startDate=2025-01-01&endDate=2026-02-04'
+  );
+  const overMax = await get(
+    '/export/events/summary?startDate=2025-01-01&endDate=2026-02-05'
+  );
+
+  expect(atMax.status).toBe(200);
+  expect(overMax.status).toBe(422);
+  expect(getEventSummary).toHaveBeenCalledTimes(1);
+});
+
+test('summary: an end before the start is refused', async () => {
+  const response = await get(
+    '/export/events/summary?startDate=2026-03-02&endDate=2026-03-01'
+  );
+
+  expect(response.status).toBe(422);
+  expect(getEventSummary).not.toHaveBeenCalled();
+});
+
+const stopOnce = {
+  '/export/events/changes': () =>
+    getEventChanges.mockImplementationOnce(() =>
+      Promise.reject(new ExportQueryTimeoutError())
+    ),
+  '/export/events/summary': () =>
+    getEventSummary.mockImplementationOnce(() =>
+      Promise.reject(new ExportQueryTimeoutError())
+    ),
+};
+
+for (const route of ROUTES) {
+  test(`${route}: a query that ClickHouse stopped for time answers 503`, async () => {
+    stopOnce[route]();
+
+    const response = await get(route);
+
+    expect(reader[route]).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(503);
+  });
+}

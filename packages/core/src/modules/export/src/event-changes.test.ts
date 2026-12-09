@@ -224,6 +224,8 @@ test('an event stored in more than one row comes once, and the day counts agree'
   ).sort();
   const summary = await getEventSummary(deps, {
     projectId: REDELIVERED_PROJECT_ID,
+    startDate: '2026-04-01',
+    endDate: '2026-04-30',
   });
 
   for (const limit of [1, 2, 3, 100]) {
@@ -265,19 +267,27 @@ test('rows before 1970 or after 2149-06-06 are in no page and in no count', asyn
     );
   }
   expect(await stored.json()).toEqual([{ stored: TIME_EDGE_ROWS.length }]);
-  expect(
-    await getEventSummary(deps, { projectId: TIME_EDGE_PROJECT_ID })
-  ).toEqual({
-    project: { id: TIME_EDGE_PROJECT_ID, name: 'Feed project' },
-    totalCount: 3,
-    firstEventAt: '1970-01-01T00:00:00.000Z',
-    lastEventAt: '2149-06-05T12:00:00.000Z',
-    days: [
-      { date: '1970-01-01', count: 1 },
-      { date: '2026-03-01', count: 1 },
-      { date: '2149-06-05', count: 1 },
-    ],
+  const daysOf = async (startDate: string, endDate: string) => {
+    const summary = await getEventSummary(deps, {
+      projectId: TIME_EDGE_PROJECT_ID,
+      startDate,
+      endDate,
+    });
+    return summary.days;
+  };
+  const summary = await getEventSummary(deps, {
+    projectId: TIME_EDGE_PROJECT_ID,
   });
+  expect(summary.totalCount).toBe(3);
+  expect(summary.firstEventAt).toBe('1970-01-01T00:00:00.000Z');
+  expect(summary.lastEventAt).toBe('2149-06-05T12:00:00.000Z');
+  expect(await daysOf('1969-12-01', '1970-01-31')).toEqual([
+    { date: '1970-01-01', count: 1 },
+  ]);
+  expect(await daysOf('2149-06-01', '2149-06-06')).toEqual([
+    { date: '2149-06-05', count: 1 },
+  ]);
+  expect(await daysOf('2150-01-01', '2150-01-02')).toEqual([]);
 });
 
 test('the ordered reads take only the key columns, and the rows are read with no sort', async () => {

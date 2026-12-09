@@ -7,6 +7,7 @@ import {
   formatClickhouseDateTime64,
 } from '../../event/src/dates';
 import { MIN_CREATED_AT, validCreatedAt } from './event-time-range';
+import { FEED_QUERY_SECONDS, withQueryTimeout } from './query-limits';
 
 export const CHANGES_DEFAULT_LIMIT = 1000;
 export const CHANGES_MAX_LIMIT = 5000;
@@ -19,8 +20,15 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const WINDOW_GROWTH = 4;
 // One stream stops after the first blocks. More streams read ahead in every
 // part. One granule per block keeps the read per part small.
-const IN_ORDER_KEY_READ = { max_threads: 1, max_block_size: '8192' } as const;
-const ROW_READ = { max_threads: 2 } as const;
+const IN_ORDER_KEY_READ = {
+  max_threads: 1,
+  max_block_size: '8192',
+  max_execution_time: FEED_QUERY_SECONDS,
+} as const;
+const ROW_READ = {
+  max_threads: 2,
+  max_execution_time: FEED_QUERY_SECONDS,
+} as const;
 
 export interface ChangesCursor {
   /** `YYYY-MM-DD HH:mm:ss.SSS` in UTC. */
@@ -181,7 +189,8 @@ async function queryMillisecondKeys(
         AND toString(id) > ${sql.string(afterId)}
       ORDER BY event_id
       LIMIT ${sql.uint64(take)}
-    `
+    `,
+    ROW_READ
   );
   return toEventKeys(rows);
 }
@@ -381,7 +390,14 @@ const keyOf = (createdAt: string, id: string): string => `${createdAt}|${id}`;
  * first or the last millisecond of the page, g = 8192, p = parts that hold
  * rows of the project in the time windows read.
  */
-export async function getEventChanges(
+export function getEventChanges(
+  deps: ServiceDeps,
+  input: EventChangesInput
+): Promise<EventChangesPage> {
+  return withQueryTimeout(() => readPage(deps, input));
+}
+
+async function readPage(
   deps: ServiceDeps,
   input: EventChangesInput
 ): Promise<EventChangesPage> {
