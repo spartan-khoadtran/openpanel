@@ -12,8 +12,8 @@ Requires a `read` or `root` client — the default `write` client does not have 
 | Endpoint | Description |
 |----------|-------------|
 | `GET /export/events` | Paginated list of raw events with optional filtering |
-| `GET /export/events/changes` | All events in insert order, with a cursor. Made to copy a project and follow new events |
-| `GET /export/events/summary` | Total event count, first and last event time, and the count per UTC day |
+| `GET /export/events/changes` | All events in `created_at` order, with a cursor. Made to copy a project and follow new events |
+| `GET /export/events/summary` | Stored row total, first and last event time, and the distinct event ids per UTC day |
 | `GET /export/charts` | Aggregated time-series data with breakdowns |
 
 ### Filtering events
@@ -29,8 +29,8 @@ Use `/export/events/changes` when you need every event of a project in your own 
 | `projectId` | The project. A `read` client can leave it out |
 | `after` | The `next` value of the last page you stored. Leave it out to start from the oldest event |
 | `limit` | Events per page. Default `1000`, max `5000` |
-| `from` | Only events with `created_at` at or after this ISO 8601 time. Optional |
-| `to` | Only events with `created_at` before this ISO 8601 time. Optional |
+| `from` | Only events with `created_at` at or after this ISO 8601 time. Optional. From `1970-01-01` to `2149-06-06` |
+| `to` | Only events with `created_at` before this ISO 8601 time. Optional. From `1970-01-01` to `2149-06-06` |
 
 ```json
 {
@@ -61,7 +61,11 @@ Things to know:
 - `next` is always set. When a page is empty it equals the `after` you sent.
 - Treat `next` as an opaque string. Do not build or change it.
 - Each event has all stored fields: `id`, `name`, `project_id`, `device_id`, `profile_id`, `session_id`, `created_at`, `inserted_at`, `imported_at`, `properties`, `groups`, `revenue`, `sdk_name`, `sdk_version`, `path`, `origin`, `referrer`, `referrer_name`, `referrer_type`, `duration`, `country`, `city`, `region`, `longitude`, `latitude`, `os`, `os_version`, `browser`, `browser_version`, `device`, `brand`, `model`. Times are ISO 8601 in UTC with milliseconds.
+- Each event comes once. OpenPanel can store one event in more than one row. The feed returns one of them.
 - Use the event `id` to drop repeats when you read a time range again.
+- Only events with a `created_at` from `1970-01-01` to `2149-06-06` (UTC) are returned. An event outside that range is in no page and in no count of the summary.
+- A `from` or `to` outside that range gets `422`. An `after` that this endpoint did not make gets `400`.
+- A page that takes too long gets `503`. Call again with the same `after`.
 
 #### The cursor alone misses late events
 
@@ -74,7 +78,7 @@ The cursor only moves forward in `created_at`. An event can be stored with a `cr
 The cursor never returns such an event. To find them, compare counts per day:
 
 1. Call `/export/events/summary` with `startDate` and `endDate` for the days you want to check.
-2. Compare each day's `count` with the number of events you hold for that UTC day.
+2. Compare each day's `count` with the number of distinct event ids you hold for that UTC day.
 3. For a day that differs, read it again: call `/export/events/changes` with `from` set to the start of the day and `to` set to the start of the next day, with no `after`, and follow `next` until `hasMore` is `false`. Do not store this `next` as your main cursor.
 
 Run this check on a schedule, for example every night for the last days. You can also set `to` a few minutes in the past on your normal calls, so fewer fresh events land behind the cursor.
@@ -89,10 +93,19 @@ Run this check on a schedule, for example every night for the last days. You can
 | `startDate` | First UTC day of `days`, as `YYYY-MM-DD`. Optional |
 | `endDate` | Last UTC day of `days`, as `YYYY-MM-DD`. Optional |
 
+The range from `startDate` to `endDate` may hold 400 days at most. A longer range gets `422`. So does a day outside `1970-01-01` to `2149-06-06`.
+
+- No dates: `days` covers the last 400 days, up to today in UTC.
+- Only `startDate`: 400 days from that day.
+- Only `endDate`: 400 days up to that day.
+
+To check more than 400 days, call it once per range.
+
 ```json
 {
   "project": { "id": "my-project", "name": "My project" },
-  "totalCount": 6,
+  "range": { "startDate": "2026-03-01", "endDate": "2026-03-31" },
+  "totalCount": 7,
   "firstEventAt": "2026-03-01T00:00:00.000Z",
   "lastEventAt": "2026-03-04T18:30:00.000Z",
   "days": [
@@ -103,7 +116,11 @@ Run this check on a schedule, for example every night for the last days. You can
 }
 ```
 
-`totalCount`, `firstEventAt` and `lastEventAt` cover the whole project. `days` counts events by the UTC day of `created_at`, is exact, and only lists days that have events. A day with no events is not in the list, so treat a missing day as zero.
+- `range` is the first and last UTC day that `days` covers.
+- `days` counts distinct event ids by the UTC day of `created_at`. It is exact. It only lists days that have events, so treat a missing day as zero.
+- `totalCount` is a fast count of stored rows in the whole project. An event stored in two rows counts twice, so it can be higher than the number of events. Do not compare it with your copy. Compare the days.
+- `firstEventAt` and `lastEventAt` cover the whole project.
+- A call that takes too long gets `503`. Ask for fewer days.
 
 ### Chart series
 
