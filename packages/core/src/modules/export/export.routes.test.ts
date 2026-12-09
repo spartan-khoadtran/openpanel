@@ -306,3 +306,57 @@ for (const route of ROUTES) {
     expect(response.status).toBe(503);
   });
 }
+
+test('changes: a from or to outside 1970-01-01 to 2149-06-06 is refused', async () => {
+  const outside = [
+    'from=1969-12-31T23:59:59.999Z',
+    'from=2149-06-07T00:00:00.000Z',
+    'from=%2B275760-09-13T00:00:00.000Z',
+    'to=9999-01-01T00:00:00.000Z',
+    'to=1969-01-01T00:00:00.000Z',
+  ];
+
+  for (const query of outside) {
+    const response = await get(`/export/events/changes?${query}`);
+
+    expect(response.status).toBe(422);
+  }
+  expect(getEventChanges).not.toHaveBeenCalled();
+});
+
+test('changes: a from and to on the edges of the valid range are read', async () => {
+  const response = await get(
+    '/export/events/changes?from=1970-01-01T00:00:00.000Z&to=2149-06-06T23:59:59.999Z'
+  );
+
+  expect(response.status).toBe(200);
+  expect(getEventChanges).toHaveBeenCalledTimes(1);
+});
+
+test('changes: a cursor with a time outside the valid range gets 400', async () => {
+  const outside = ['2150-01-01 00:00:00.000', '1969-12-31 23:59:59.999'];
+
+  for (const createdAt of outside) {
+    const cursor = Buffer.from(`${createdAt}|`).toString('base64url');
+    const response = await get(`/export/events/changes?after=${cursor}`);
+
+    expect(response.status).toBe(400);
+  }
+  expect(getEventChanges).not.toHaveBeenCalled();
+});
+
+test('summary: a day outside 1970-01-01 to 2149-06-06 is refused', async () => {
+  const outside = [
+    'startDate=1969-12-31',
+    'endDate=2149-06-07',
+    'startDate=9999-01-01',
+    'endDate=0001-01-01',
+  ];
+
+  for (const query of outside) {
+    const response = await get(`/export/events/summary?${query}`);
+
+    expect(response.status).toBe(422);
+  }
+  expect(getEventSummary).not.toHaveBeenCalled();
+});
