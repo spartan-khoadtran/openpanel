@@ -22,10 +22,12 @@ import {
   encodeChangesCursor,
   getEventChanges,
 } from './event-changes';
+import { getEventSummary } from './event-summary';
 
 const PROJECT_ID = 'test-export-changes';
 const OTHER_PROJECT_ID = 'test-export-changes-other';
 const SPARSE_PROJECT_ID = 'test-export-changes-sparse';
+const REDELIVERED_PROJECT_ID = 'test-export-changes-redelivered';
 const IMPORT_MILLISECOND = '2026-03-01 12:00:00.500';
 const IMPORT_ROWS = 23;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -34,6 +36,7 @@ const client = createClient({ url: TEST_CLICKHOUSE_URL });
 const queries: string[] = [];
 const deps = {
   ch: client,
+  db: { project: { findUnique: async () => ({ name: 'Feed project' }) } },
   logger: {
     ...recordingLogger(),
     info: (line: { query?: string }) => {
@@ -91,6 +94,28 @@ const SPARSE_ROWS: SeedRow[] = [
   row('2031-02-03 04:05:06.007', SPARSE_PROJECT_ID),
 ];
 
+// Kafka delivered some messages again, so the same event is stored in two or
+// three rows. The table does not merge them.
+const REDELIVERED_ONCE = row('2026-04-01 08:00:00.000', REDELIVERED_PROJECT_ID);
+const REDELIVERED_TWICE = row(
+  '2026-04-02 09:30:00.250',
+  REDELIVERED_PROJECT_ID
+);
+const REDELIVERED_EVENTS: SeedRow[] = [
+  row('2026-04-01 07:00:00.000', REDELIVERED_PROJECT_ID),
+  REDELIVERED_ONCE,
+  row('2026-04-01 08:00:00.000', REDELIVERED_PROJECT_ID),
+  row('2026-04-01 08:00:00.000', REDELIVERED_PROJECT_ID),
+  REDELIVERED_TWICE,
+  row('2026-04-02 10:00:00.000', REDELIVERED_PROJECT_ID),
+];
+const REDELIVERED_ROWS: SeedRow[] = [
+  ...REDELIVERED_EVENTS,
+  REDELIVERED_ONCE,
+  REDELIVERED_TWICE,
+  REDELIVERED_TWICE,
+];
+
 const toIso = (createdAt: string) => `${createdAt.replace(' ', 'T')}Z`;
 const key = (createdAt: string, id: string) => `${createdAt}|${id}`;
 const EXPECTED_KEYS = ROWS.map((seeded) =>
@@ -99,7 +124,7 @@ const EXPECTED_KEYS = ROWS.map((seeded) =>
 
 async function deleteRows() {
   await client.command({
-    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}', '${SPARSE_PROJECT_ID}')`,
+    query: `DELETE FROM events WHERE project_id IN ('${PROJECT_ID}', '${OTHER_PROJECT_ID}', '${SPARSE_PROJECT_ID}', '${REDELIVERED_PROJECT_ID}')`,
   });
 }
 
@@ -141,6 +166,7 @@ beforeAll(async () => {
     values: [
       ...ROWS,
       ...SPARSE_ROWS,
+      ...REDELIVERED_ROWS,
       row('2026-03-01 12:00:00.500', OTHER_PROJECT_ID),
     ],
     format: 'JSONEachRow',
@@ -176,6 +202,38 @@ test('rows years apart and a row in the future are all found, for any page size'
       true
     );
   }
+});
+
+test('an event stored in more than one row comes once, and the day counts agree', async () => {
+  const expected = REDELIVERED_EVENTS.map((seeded) =>
+    key(toIso(seeded.created_at), seeded.id)
+  ).sort();
+  const summary = await getEventSummary(deps, {
+    projectId: REDELIVERED_PROJECT_ID,
+  });
+
+  for (const limit of [1, 2, 3, 100]) {
+    const pages = await readAll(limit, {}, REDELIVERED_PROJECT_ID);
+    const events = pages.flatMap((page) => page.data);
+    const idsPerDay = new Map<string, Set<string>>();
+    for (const event of events) {
+      const day = event.created_at.slice(0, 'YYYY-MM-DD'.length);
+      idsPerDay.set(day, (idsPerDay.get(day) ?? new Set()).add(event.id));
+    }
+
+    expect(keysOf(pages)).toEqual(expected);
+    expect(pages.slice(0, -1).every((page) => page.data.length === limit)).toBe(
+      true
+    );
+    expect(
+      [...idsPerDay].map(([date, ids]) => ({ date, count: ids.size }))
+    ).toEqual(summary.days);
+  }
+  expect(summary.days).toEqual([
+    { date: '2026-04-01', count: 4 },
+    { date: '2026-04-02', count: 2 },
+  ]);
+  expect(summary.totalCount).toBe(REDELIVERED_ROWS.length);
 });
 
 test('the ordered reads take only the key columns, and the rows are read with no sort', async () => {
